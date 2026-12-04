@@ -1,220 +1,499 @@
+"""Optional graphical interface. Uses the same data layer (db_ops.py) as the CLI.
+Run with:  python gui.py
+"""
+import sqlite3
 import tkinter as tk
 from tkinter import ttk, messagebox
+
 from db_ops import (
     get_connection, initialize_db,
-    list_books, add_book, delete_book, search_books,
-    list_authors, add_author,
-    list_loans, checkout_book, return_book
+    list_authors, search_authors, add_author, update_author, delete_author,
+    list_books, search_books, add_book, update_book, delete_book,
+    list_borrowers, search_borrowers, add_borrower, update_borrower, delete_borrower,
+    list_loans, checkout_book, return_book, delete_loan,
 )
+
+
+# ---------- HELPERS ----------
+
+def friendly(e):
+    """Turn a raw sqlite3 error into a message a person can read."""
+    m = str(e)
+    if "Loan.book_id" in m:
+        return "That book is already on loan."
+    if "UNIQUE" in m:
+        return "That value already exists (duplicate ISBN or email)."
+    if "CHECK" in m:
+        return "Invalid value (blank text, year outside 1000-2100, or bad email)."
+    if "FOREIGN KEY" in m:
+        return "That record doesn't exist."
+    return f"Invalid data: {m}"
+
+
+def sort_tree(tree, col, reverse):
+    """Sort a Treeview by a column (numbers numerically, text alphabetically)."""
+    data = [(tree.set(k, col), k) for k in tree.get_children("")]
+    try:
+        data.sort(key=lambda t: float(t[0]), reverse=reverse)
+    except ValueError:
+        data.sort(key=lambda t: t[0].lower(), reverse=reverse)
+    for index, (_, k) in enumerate(data):
+        tree.move(k, "", index)
+    tree.heading(col, command=lambda: sort_tree(tree, col, not reverse))
+
+
+def make_tree(parent, columns, widths):
+    """A Treeview with a scrollbar and click-to-sort headings."""
+    frame = ttk.Frame(parent)
+    frame.pack(expand=True, fill="both", padx=10, pady=5)
+    tree = ttk.Treeview(frame, columns=columns, show="headings", selectmode="browse")
+    scroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+    tree.configure(yscrollcommand=scroll.set)
+    tree.pack(side="left", expand=True, fill="both")
+    scroll.pack(side="right", fill="y")
+    for col, width in zip(columns, widths):
+        tree.heading(col, text=col, command=lambda c=col: sort_tree(tree, c, False))
+        tree.column(col, width=width, anchor="w")
+    return tree
+
+
+def id_from_choice(text):
+    """Dropdown entries look like '16: 1984'. Returns 16, or None if empty."""
+    text = text.strip()
+    if not text:
+        return None
+    return int(text.split(":")[0])
+
+
+# ---------- APP ----------
 
 class LibraryApp:
     def __init__(self, root):
         self.root = root
         self.root.title("Library Manager (GUI)")
-        self.root.geometry("900x600")
-        
+        self.root.geometry("950x620")
+
         self.conn = get_connection()
         initialize_db(self.conn)
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
-        # Notebook (Tabs)
+        self.status = tk.StringVar(value="Ready.")
+        ttk.Label(root, textvariable=self.status, anchor="w",
+                  relief="sunken").pack(side="bottom", fill="x")
+
         self.notebook = ttk.Notebook(root)
-        self.notebook.pack(expand=True, fill='both', padx=10, pady=10)
-
+        self.notebook.pack(expand=True, fill="both", padx=10, pady=10)
         self.tab_books = ttk.Frame(self.notebook)
         self.tab_authors = ttk.Frame(self.notebook)
+        self.tab_borrowers = ttk.Frame(self.notebook)
         self.tab_loans = ttk.Frame(self.notebook)
-
-        self.notebook.add(self.tab_books, text='Books')
-        self.notebook.add(self.tab_authors, text='Authors')
-        self.notebook.add(self.tab_loans, text='Loans')
+        self.notebook.add(self.tab_books, text="Books")
+        self.notebook.add(self.tab_authors, text="Authors")
+        self.notebook.add(self.tab_borrowers, text="Borrowers")
+        self.notebook.add(self.tab_loans, text="Loans")
 
         self.build_books_tab()
         self.build_authors_tab()
+        self.build_borrowers_tab()
         self.build_loans_tab()
+        self.refresh_all()
+
+    # ----- shared plumbing -----
+
+    def on_close(self):
+        self.conn.close()
+        self.root.destroy()
+
+    def say(self, msg):
+        self.status.set(msg)
+
+    def run(self, fn, *args):
+        """Call a db function, showing a friendly dialog on failure.
+        Returns (ok, result)."""
+        try:
+            return True, fn(*args)
+        except sqlite3.IntegrityError as e:
+            messagebox.showerror("Invalid data", friendly(e))
+        except ValueError as e:
+            messagebox.showerror("Not allowed", str(e))
+        except sqlite3.Error as e:
+            messagebox.showerror("Database error", str(e))
+        return False, None
+
+    def selected_id(self, tree, what):
+        """ID (first column) of the selected row, or None with a hint."""
+        sel = tree.selection()
+        if not sel:
+            messagebox.showinfo("Select a row", f"Click a {what} in the table first.")
+            return None
+        return tree.item(sel[0])["values"][0]
+
+    def refresh_all(self):
+        """Refresh every tab and dropdown (a delete can cascade into other tabs)."""
+        self.refresh_books()
+        self.refresh_authors()
+        self.refresh_borrowers()
+        self.refresh_loans()
+        self.refresh_choices()
+
+    def refresh_choices(self):
+        authors = [f"{r[0]}: {r[1]}" for r in list_authors(self.conn)]
+        books = [f"{r[0]}: {r[1]}" for r in list_books(self.conn)]
+        borrowers = [f"{r[0]}: {r[1]}" for r in list_borrowers(self.conn)]
+        self.book_author_cb["values"] = authors
+        self.loan_book_cb["values"] = books
+        self.loan_borrower_cb["values"] = borrowers
+
+    def fill_tree(self, tree, rows):
+        for item in tree.get_children():
+            tree.delete(item)
+        for row in rows:
+            tree.insert("", "end", values=["" if v is None else v for v in row])
+
+    def labeled_entry(self, form, label, row, col, width=24):
+        ttk.Label(form, text=label).grid(row=row, column=col, padx=5, pady=2, sticky="e")
+        var = tk.StringVar()
+        ttk.Entry(form, textvariable=var, width=width).grid(
+            row=row, column=col + 1, padx=5, pady=2, sticky="w")
+        return var
+
+    def search_bar(self, parent, label, var, on_search, on_clear):
+        top = ttk.Frame(parent)
+        top.pack(fill="x", padx=10, pady=5)
+        ttk.Label(top, text=label).pack(side="left")
+        entry = ttk.Entry(top, textvariable=var, width=30)
+        entry.pack(side="left", padx=5)
+        entry.bind("<Return>", lambda _e: on_search())
+        ttk.Button(top, text="Search", command=on_search).pack(side="left")
+        ttk.Button(top, text="Clear", command=on_clear).pack(side="left", padx=5)
+
+    # ----- BOOKS -----
 
     def build_books_tab(self):
-        # Search Bar
-        top_frame = ttk.Frame(self.tab_books)
-        top_frame.pack(fill='x', padx=10, pady=5)
-        ttk.Label(top_frame, text="Search (Title/Author/ISBN):").pack(side='left')
-        self.search_var = tk.StringVar()
-        ttk.Entry(top_frame, textvariable=self.search_var).pack(side='left', padx=5)
-        ttk.Button(top_frame, text="Search", command=self.refresh_books).pack(side='left')
+        self.book_search = tk.StringVar()
+        self.search_bar(self.tab_books, "Search (title / author / ISBN):",
+                        self.book_search, self.refresh_books, self.clear_book_search)
+        self.book_tree = make_tree(self.tab_books,
+                                   ("ID", "Title", "ISBN", "Year", "Author"),
+                                   (50, 300, 140, 60, 180))
+        self.book_tree.bind("<<TreeviewSelect>>", self.on_book_select)
 
-        # Treeview
-        columns = ("ID", "Title", "ISBN", "Year", "Author")
-        self.book_tree = ttk.Treeview(self.tab_books, columns=columns, show='headings')
-        for col in columns:
-            self.book_tree.heading(col, text=col)
-            self.book_tree.column(col, width=120)
-        self.book_tree.pack(expand=True, fill='both', padx=10, pady=5)
+        form = ttk.Frame(self.tab_books)
+        form.pack(fill="x", padx=10, pady=10)
+        self.book_title = self.labeled_entry(form, "Title:", 0, 0)
+        self.book_isbn = self.labeled_entry(form, "ISBN (optional):", 0, 2)
+        self.book_year = self.labeled_entry(form, "Year (optional):", 1, 0)
+        ttk.Label(form, text="Author (new books):").grid(row=1, column=2, padx=5, sticky="e")
+        self.book_author_var = tk.StringVar()
+        self.book_author_cb = ttk.Combobox(form, textvariable=self.book_author_var,
+                                           state="readonly", width=28)
+        self.book_author_cb.grid(row=1, column=3, padx=5, sticky="w")
 
-        # Form
-        form_frame = ttk.Frame(self.tab_books)
-        form_frame.pack(fill='x', padx=10, pady=10)
+        btns = ttk.Frame(self.tab_books)
+        btns.pack(fill="x", padx=10, pady=(0, 10))
+        ttk.Button(btns, text="Add Book", command=self.add_book).pack(side="left", padx=5)
+        ttk.Button(btns, text="Update Selected", command=self.update_book).pack(side="left", padx=5)
+        ttk.Button(btns, text="Delete Selected", command=self.delete_book).pack(side="left", padx=5)
+        ttk.Button(btns, text="Clear Form", command=self.clear_book_form).pack(side="left", padx=5)
+        ttk.Label(btns, text="(Update changes title / ISBN / year; blank = keep)").pack(
+            side="left", padx=10)
 
-        ttk.Label(form_frame, text="Title:").grid(row=0, column=0, padx=5)
-        self.entry_title = ttk.Entry(form_frame)
-        self.entry_title.grid(row=0, column=1, padx=5)
+    def refresh_books(self):
+        term = self.book_search.get().strip()
+        rows = search_books(self.conn, term) if term else list_books(self.conn)
+        self.fill_tree(self.book_tree, rows)
+        self.say(f"{len(rows)} book(s) shown.")
 
-        ttk.Label(form_frame, text="ISBN (opt):").grid(row=0, column=2, padx=5)
-        self.entry_isbn = ttk.Entry(form_frame)
-        self.entry_isbn.grid(row=0, column=3, padx=5)
-
-        ttk.Label(form_frame, text="Year (opt):").grid(row=1, column=0, padx=5)
-        self.entry_year = ttk.Entry(form_frame)
-        self.entry_year.grid(row=1, column=1, padx=5)
-
-        ttk.Label(form_frame, text="Author ID:").grid(row=1, column=2, padx=5)
-        self.entry_author = ttk.Entry(form_frame)
-        self.entry_author.grid(row=1, column=3, padx=5)
-
-        ttk.Button(form_frame, text="Add Book", command=self.add_book).grid(row=0, column=4, rowspan=2, padx=10, pady=5)
-        ttk.Button(form_frame, text="Delete Selected", command=self.delete_book).grid(row=0, column=5, rowspan=2, padx=10, pady=5)
-
+    def clear_book_search(self):
+        self.book_search.set("")
         self.refresh_books()
 
-    def build_authors_tab(self):
-        columns = ("ID", "Name", "Nationality")
-        self.author_tree = ttk.Treeview(self.tab_authors, columns=columns, show='headings')
-        for col in columns:
-            self.author_tree.heading(col, text=col)
-            self.author_tree.column(col, width=150)
-        self.author_tree.pack(expand=True, fill='both', padx=10, pady=5)
+    def clear_book_form(self):
+        for var in (self.book_title, self.book_isbn, self.book_year, self.book_author_var):
+            var.set("")
 
-        form_frame = ttk.Frame(self.tab_authors)
-        form_frame.pack(fill='x', padx=10, pady=10)
+    def on_book_select(self, _event=None):
+        sel = self.book_tree.selection()
+        if not sel:
+            return
+        values = self.book_tree.item(sel[0])["values"]
+        self.book_title.set(values[1])
+        self.book_isbn.set(values[2])
+        self.book_year.set(values[3])
 
-        ttk.Label(form_frame, text="Name:").grid(row=0, column=0, padx=5)
-        self.entry_author_name = ttk.Entry(form_frame)
-        self.entry_author_name.grid(row=0, column=1, padx=5)
-
-        ttk.Label(form_frame, text="Nationality:").grid(row=0, column=2, padx=5)
-        self.entry_author_nat = ttk.Entry(form_frame)
-        self.entry_author_nat.grid(row=0, column=3, padx=5)
-
-        ttk.Button(form_frame, text="Add Author", command=self.add_author).grid(row=0, column=4, padx=10)
-
-        self.refresh_authors()
-
-    def build_loans_tab(self):
-        columns = ("Loan ID", "Book", "Borrower", "Loaned", "Returned")
-        self.loan_tree = ttk.Treeview(self.tab_loans, columns=columns, show='headings')
-        for col in columns:
-            self.loan_tree.heading(col, text=col)
-            self.loan_tree.column(col, width=120)
-        self.loan_tree.pack(expand=True, fill='both', padx=10, pady=5)
-
-        form_frame = ttk.Frame(self.tab_loans)
-        form_frame.pack(fill='x', padx=10, pady=10)
-
-        ttk.Label(form_frame, text="Book ID:").grid(row=0, column=0, padx=5)
-        self.entry_loan_book = ttk.Entry(form_frame, width=10)
-        self.entry_loan_book.grid(row=0, column=1, padx=5)
-
-        ttk.Label(form_frame, text="Borrower ID:").grid(row=0, column=2, padx=5)
-        self.entry_loan_borrower = ttk.Entry(form_frame, width=10)
-        self.entry_loan_borrower.grid(row=0, column=3, padx=5)
-
-        ttk.Button(form_frame, text="Checkout Book", command=self.checkout_book).grid(row=0, column=4, padx=10)
-        ttk.Button(form_frame, text="Return Selected Loan", command=self.return_book).grid(row=0, column=5, padx=10)
-
-        self.refresh_loans()
-
-    # --- Book Actions ---
-    def refresh_books(self):
-        for item in self.book_tree.get_children():
-            self.book_tree.delete(item)
-        term = self.search_var.get().strip()
-        rows = search_books(self.conn, term) if term else list_books(self.conn)
-        for row in rows:
-            self.book_tree.insert('', 'end', values=(row[0], row[1], row[2] or "", row[3] or "", row[4]))
+    def parse_year(self):
+        """Returns (ok, year_or_None). Shows a warning if not a number."""
+        year = self.book_year.get().strip()
+        if year and not year.isdigit():
+            messagebox.showwarning("Input error", "Year must be a whole number.")
+            return False, None
+        return True, int(year) if year else None
 
     def add_book(self):
-        title = self.entry_title.get().strip()
-        isbn = self.entry_isbn.get().strip() or None
-        year = self.entry_year.get().strip()
-        author_id = self.entry_author.get().strip()
-        
-        if not title or not author_id.isdigit() or (year and not year.isdigit()):
-            messagebox.showwarning("Input Error", "Title and Author ID (number) are required. Year must be a number.")
+        title = self.book_title.get().strip()
+        isbn = self.book_isbn.get().strip() or None
+        author_id = id_from_choice(self.book_author_var.get())
+        if not title or author_id is None:
+            messagebox.showwarning("Input error", "Title and Author are required.")
             return
-        
-        try:
-            add_book(self.conn, title, isbn, int(year) if year else None, int(author_id))
-            self.refresh_books()
-            self.entry_title.delete(0, 'end')
-            self.entry_isbn.delete(0, 'end')
-            self.entry_year.delete(0, 'end')
-            self.entry_author.delete(0, 'end')
-        except Exception as e:
-            messagebox.showerror("Database Error", str(e))
+        ok, year = self.parse_year()
+        if not ok:
+            return
+        ok, _ = self.run(add_book, self.conn, title, isbn, year, author_id)
+        if ok:
+            self.clear_book_form()
+            self.refresh_all()
+            self.say(f"Added book: {title}")
+
+    def update_book(self):
+        book_id = self.selected_id(self.book_tree, "book")
+        if book_id is None:
+            return
+        ok, year = self.parse_year()
+        if not ok:
+            return
+        title = self.book_title.get().strip() or None
+        isbn = self.book_isbn.get().strip() or None
+        ok, found = self.run(update_book, self.conn, book_id, title, isbn, year)
+        if ok:
+            self.refresh_all()
+            self.say("Book updated." if found else "No book with that ID.")
 
     def delete_book(self):
-        selected = self.book_tree.selection()
-        if not selected: return
-        book_id = self.book_tree.item(selected[0])['values'][0]
+        book_id = self.selected_id(self.book_tree, "book")
+        if book_id is None:
+            return
         if messagebox.askyesno("Confirm", "Delete this book and all its loan history?"):
-            delete_book(self.conn, book_id)
-            self.refresh_books()
-            self.refresh_loans()
+            ok, found = self.run(delete_book, self.conn, book_id)
+            if ok:
+                self.clear_book_form()
+                self.refresh_all()
+                self.say("Book deleted." if found else "No book with that ID.")
 
-    # --- Author Actions ---
+    # ----- AUTHORS -----
+
+    def build_authors_tab(self):
+        self.author_search = tk.StringVar()
+        self.search_bar(self.tab_authors, "Search (name / nationality):",
+                        self.author_search, self.refresh_authors, self.clear_author_search)
+        self.author_tree = make_tree(self.tab_authors, ("ID", "Name", "Nationality"),
+                                     (50, 300, 200))
+        self.author_tree.bind("<<TreeviewSelect>>", self.on_author_select)
+
+        form = ttk.Frame(self.tab_authors)
+        form.pack(fill="x", padx=10, pady=10)
+        self.author_name = self.labeled_entry(form, "Name:", 0, 0)
+        self.author_nat = self.labeled_entry(form, "Nationality:", 0, 2)
+
+        btns = ttk.Frame(self.tab_authors)
+        btns.pack(fill="x", padx=10, pady=(0, 10))
+        ttk.Button(btns, text="Add Author", command=self.add_author).pack(side="left", padx=5)
+        ttk.Button(btns, text="Update Selected", command=self.update_author).pack(side="left", padx=5)
+        ttk.Button(btns, text="Delete Selected", command=self.delete_author).pack(side="left", padx=5)
+        ttk.Button(btns, text="Clear Form", command=self.clear_author_form).pack(side="left", padx=5)
+
     def refresh_authors(self):
-        for item in self.author_tree.get_children():
-            self.author_tree.delete(item)
-        for row in list_authors(self.conn):
-            self.author_tree.insert('', 'end', values=(row[0], row[1], row[2] or ""))
+        term = self.author_search.get().strip()
+        rows = search_authors(self.conn, term) if term else list_authors(self.conn)
+        self.fill_tree(self.author_tree, rows)
+
+    def clear_author_search(self):
+        self.author_search.set("")
+        self.refresh_authors()
+
+    def clear_author_form(self):
+        self.author_name.set("")
+        self.author_nat.set("")
+
+    def on_author_select(self, _event=None):
+        sel = self.author_tree.selection()
+        if sel:
+            values = self.author_tree.item(sel[0])["values"]
+            self.author_name.set(values[1])
+            self.author_nat.set(values[2])
 
     def add_author(self):
-        name = self.entry_author_name.get().strip()
-        nat = self.entry_author_nat.get().strip() or None
-        if name:
-            try:
-                add_author(self.conn, name, nat)
-                self.refresh_authors()
-                self.entry_author_name.delete(0, 'end')
-                self.entry_author_nat.delete(0, 'end')
-            except Exception as e:
-                messagebox.showerror("Database Error", str(e))
-        else:
-            messagebox.showwarning("Input Error", "Name is required.")
+        name = self.author_name.get().strip()
+        nat = self.author_nat.get().strip() or None
+        if not name:
+            messagebox.showwarning("Input error", "Name is required.")
+            return
+        ok, _ = self.run(add_author, self.conn, name, nat)
+        if ok:
+            self.clear_author_form()
+            self.refresh_all()
+            self.say(f"Added author: {name}")
 
-    # --- Loan Actions ---
+    def update_author(self):
+        author_id = self.selected_id(self.author_tree, "author")
+        if author_id is None:
+            return
+        name = self.author_name.get().strip() or None
+        nat = self.author_nat.get().strip() or None
+        ok, found = self.run(update_author, self.conn, author_id, name, nat)
+        if ok:
+            self.refresh_all()
+            self.say("Author updated." if found else "No author with that ID.")
+
+    def delete_author(self):
+        author_id = self.selected_id(self.author_tree, "author")
+        if author_id is None:
+            return
+        if messagebox.askyesno("Confirm", "Delete this author?"):
+            ok, found = self.run(delete_author, self.conn, author_id)  # RESTRICT -> ValueError
+            if ok:
+                self.clear_author_form()
+                self.refresh_all()
+                self.say("Author deleted." if found else "No author with that ID.")
+
+    # ----- BORROWERS -----
+
+    def build_borrowers_tab(self):
+        self.borrower_search = tk.StringVar()
+        self.search_bar(self.tab_borrowers, "Search (name / email):",
+                        self.borrower_search, self.refresh_borrowers,
+                        self.clear_borrower_search)
+        self.borrower_tree = make_tree(self.tab_borrowers, ("ID", "Name", "Email"),
+                                       (50, 250, 300))
+        self.borrower_tree.bind("<<TreeviewSelect>>", self.on_borrower_select)
+
+        form = ttk.Frame(self.tab_borrowers)
+        form.pack(fill="x", padx=10, pady=10)
+        self.borrower_name = self.labeled_entry(form, "Name:", 0, 0)
+        self.borrower_email = self.labeled_entry(form, "Email:", 0, 2, width=30)
+
+        btns = ttk.Frame(self.tab_borrowers)
+        btns.pack(fill="x", padx=10, pady=(0, 10))
+        ttk.Button(btns, text="Add Borrower", command=self.add_borrower).pack(side="left", padx=5)
+        ttk.Button(btns, text="Update Selected", command=self.update_borrower).pack(side="left", padx=5)
+        ttk.Button(btns, text="Delete Selected", command=self.delete_borrower).pack(side="left", padx=5)
+        ttk.Button(btns, text="Clear Form", command=self.clear_borrower_form).pack(side="left", padx=5)
+
+    def refresh_borrowers(self):
+        term = self.borrower_search.get().strip()
+        rows = search_borrowers(self.conn, term) if term else list_borrowers(self.conn)
+        self.fill_tree(self.borrower_tree, rows)
+
+    def clear_borrower_search(self):
+        self.borrower_search.set("")
+        self.refresh_borrowers()
+
+    def clear_borrower_form(self):
+        self.borrower_name.set("")
+        self.borrower_email.set("")
+
+    def on_borrower_select(self, _event=None):
+        sel = self.borrower_tree.selection()
+        if sel:
+            values = self.borrower_tree.item(sel[0])["values"]
+            self.borrower_name.set(values[1])
+            self.borrower_email.set(values[2])
+
+    def add_borrower(self):
+        name = self.borrower_name.get().strip()
+        email = self.borrower_email.get().strip()
+        if not name or not email:
+            messagebox.showwarning("Input error", "Name and Email are required.")
+            return
+        ok, _ = self.run(add_borrower, self.conn, name, email)
+        if ok:
+            self.clear_borrower_form()
+            self.refresh_all()
+            self.say(f"Added borrower: {name}")
+
+    def update_borrower(self):
+        borrower_id = self.selected_id(self.borrower_tree, "borrower")
+        if borrower_id is None:
+            return
+        name = self.borrower_name.get().strip() or None
+        email = self.borrower_email.get().strip() or None
+        ok, found = self.run(update_borrower, self.conn, borrower_id, name, email)
+        if ok:
+            self.refresh_all()
+            self.say("Borrower updated." if found else "No borrower with that ID.")
+
+    def delete_borrower(self):
+        borrower_id = self.selected_id(self.borrower_tree, "borrower")
+        if borrower_id is None:
+            return
+        if messagebox.askyesno("Confirm", "Delete this borrower and their loan history?"):
+            ok, found = self.run(delete_borrower, self.conn, borrower_id)
+            if ok:
+                self.clear_borrower_form()
+                self.refresh_all()
+                self.say("Borrower deleted." if found else "No borrower with that ID.")
+
+    # ----- LOANS -----
+
+    def build_loans_tab(self):
+        top = ttk.Frame(self.tab_loans)
+        top.pack(fill="x", padx=10, pady=5)
+        self.active_only = tk.BooleanVar(value=False)
+        ttk.Checkbutton(top, text="Show active loans only", variable=self.active_only,
+                        command=self.refresh_loans).pack(side="left")
+
+        self.loan_tree = make_tree(self.tab_loans,
+                                   ("Loan ID", "Book", "Borrower", "Loaned", "Returned"),
+                                   (60, 280, 160, 100, 100))
+
+        form = ttk.Frame(self.tab_loans)
+        form.pack(fill="x", padx=10, pady=10)
+        ttk.Label(form, text="Book:").grid(row=0, column=0, padx=5, sticky="e")
+        self.loan_book_var = tk.StringVar()
+        self.loan_book_cb = ttk.Combobox(form, textvariable=self.loan_book_var,
+                                         state="readonly", width=34)
+        self.loan_book_cb.grid(row=0, column=1, padx=5)
+        ttk.Label(form, text="Borrower:").grid(row=0, column=2, padx=5, sticky="e")
+        self.loan_borrower_var = tk.StringVar()
+        self.loan_borrower_cb = ttk.Combobox(form, textvariable=self.loan_borrower_var,
+                                             state="readonly", width=24)
+        self.loan_borrower_cb.grid(row=0, column=3, padx=5)
+
+        btns = ttk.Frame(self.tab_loans)
+        btns.pack(fill="x", padx=10, pady=(0, 10))
+        ttk.Button(btns, text="Checkout Book", command=self.checkout_book).pack(side="left", padx=5)
+        ttk.Button(btns, text="Return Selected Loan", command=self.return_book).pack(side="left", padx=5)
+        ttk.Button(btns, text="Delete Selected Loan", command=self.delete_loan).pack(side="left", padx=5)
+
     def refresh_loans(self):
-        for item in self.loan_tree.get_children():
-            self.loan_tree.delete(item)
-        for row in list_loans(self.conn):
-            self.loan_tree.insert('', 'end', values=(row[0], row[1], row[2], row[3], row[4]))
+        rows = list_loans(self.conn, active_only=self.active_only.get())
+        self.fill_tree(self.loan_tree, rows)
 
     def checkout_book(self):
-        b_id = self.entry_loan_book.get().strip()
-        br_id = self.entry_loan_borrower.get().strip()
-        if not b_id.isdigit() or not br_id.isdigit():
-            messagebox.showwarning("Input Error", "Book ID and Borrower ID must be numbers.")
+        book_id = id_from_choice(self.loan_book_var.get())
+        borrower_id = id_from_choice(self.loan_borrower_var.get())
+        if book_id is None or borrower_id is None:
+            messagebox.showwarning("Input error", "Choose a book and a borrower.")
             return
-        try:
-            checkout_book(self.conn, int(b_id), int(br_id))
+        ok, _ = self.run(checkout_book, self.conn, book_id, borrower_id)  # ValueError if on loan
+        if ok:
+            self.loan_book_var.set("")
+            self.loan_borrower_var.set("")
             self.refresh_loans()
-            self.entry_loan_book.delete(0, 'end')
-            self.entry_loan_borrower.delete(0, 'end')
-        except ValueError as e:
-            messagebox.showerror("Cannot Checkout", str(e)) # Catches your custom validations!
-        except Exception as e:
-            messagebox.showerror("Database Error", str(e))
+            self.say("Book checked out.")
 
     def return_book(self):
-        selected = self.loan_tree.selection()
-        if not selected: return
-        loan_id = self.loan_tree.item(selected[0])['values'][0]
-        try:
-            success = return_book(self.conn, loan_id)
-            if success:
+        loan_id = self.selected_id(self.loan_tree, "loan")
+        if loan_id is None:
+            return
+        ok, found = self.run(return_book, self.conn, loan_id)
+        if ok:
+            if found:
                 self.refresh_loans()
+                self.say("Book returned.")
             else:
-                messagebox.showinfo("Info", "This loan is already returned or doesn't exist.")
-        except Exception as e:
-            messagebox.showerror("Error", str(e))
+                messagebox.showinfo("Info", "This loan was already returned.")
+
+    def delete_loan(self):
+        loan_id = self.selected_id(self.loan_tree, "loan")
+        if loan_id is None:
+            return
+        if messagebox.askyesno("Confirm", "Delete this loan record?"):
+            ok, found = self.run(delete_loan, self.conn, loan_id)
+            if ok:
+                self.refresh_loans()
+                self.say("Loan deleted." if found else "No loan with that ID.")
+
 
 if __name__ == "__main__":
     root = tk.Tk()
