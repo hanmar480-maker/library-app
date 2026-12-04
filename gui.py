@@ -4,6 +4,7 @@ Run with:  python gui.py
 import sqlite3
 import tkinter as tk
 from tkinter import ttk, messagebox
+from tkinter import font as tkfont
 
 from db_ops import (
     get_connection, initialize_db,
@@ -12,6 +13,96 @@ from db_ops import (
     list_borrowers, search_borrowers, add_borrower, update_borrower, delete_borrower,
     list_loans, checkout_book, return_book, delete_loan,
 )
+
+
+# ---------- THEME (classic library look) ----------
+# Change these colors to restyle the whole app.
+PARCHMENT = "#F4ECD8"   # window background
+PAPER     = "#FBF6E9"   # table / input background
+PAPER_ALT = "#F1E7CD"   # alternating table rows
+MAHOGANY  = "#4A2C1A"   # banner, table headers, selected tab
+LEATHER   = "#6B3F24"   # buttons
+LEATHER_HI = "#8A5A3A"  # button hover
+BRASS     = "#B8892B"   # accent lines
+GOLD      = "#E3C27A"   # banner title
+CREAM     = "#FFF8E7"   # text on dark backgrounds
+INK       = "#2B1B10"   # main text
+TAB       = "#D9C7A0"   # inactive tabs
+LIBRARY_GREEN = "#2F4F3E"  # selected rows
+BURGUNDY  = "#7B2D26"   # delete buttons
+BURGUNDY_HI = "#9C3A31"
+
+FONT_FAMILY = "Georgia"
+FONT_CHOICES = ["Georgia", "Palatino Linotype", "Book Antiqua", "Palatino",
+                "Times New Roman", "DejaVu Serif", "Liberation Serif"]
+
+
+def apply_theme(root):
+    """Restyle every widget. If anything goes wrong the app just keeps the default look."""
+    global FONT_FAMILY
+    available = set(tkfont.families())
+    FONT_FAMILY = next((f for f in FONT_CHOICES if f in available), "serif")
+    f = FONT_FAMILY
+
+    root.configure(bg=PARCHMENT)
+    root.option_add("*TCombobox*Listbox.background", PAPER)
+    root.option_add("*TCombobox*Listbox.foreground", INK)
+    root.option_add("*TCombobox*Listbox.selectBackground", LIBRARY_GREEN)
+    root.option_add("*TCombobox*Listbox.selectForeground", CREAM)
+    root.option_add("*TCombobox*Listbox.font", (f, 10))
+
+    st = ttk.Style()
+    st.theme_use("clam")   # 'clam' lets colors apply on Windows, Mac and Linux
+
+    st.configure(".", background=PARCHMENT, foreground=INK, font=(f, 10))
+    st.configure("TFrame", background=PARCHMENT)
+    st.configure("TLabel", background=PARCHMENT, foreground=INK, font=(f, 10))
+    st.configure("Status.TLabel", background=TAB, foreground=MAHOGANY,
+                 font=(f, 9, "italic"), padding=(10, 4))
+
+    st.configure("TNotebook", background=PARCHMENT, borderwidth=0, tabmargins=(4, 6, 4, 0))
+    st.configure("TNotebook.Tab", background=TAB, foreground=INK,
+                 font=(f, 11), padding=(20, 8), borderwidth=0)
+    st.map("TNotebook.Tab",
+           background=[("selected", MAHOGANY), ("active", BRASS)],
+           foreground=[("selected", GOLD), ("active", INK)])
+
+    st.configure("TButton", background=LEATHER, foreground=CREAM, font=(f, 10, "bold"),
+                 padding=(12, 6), borderwidth=0, focusthickness=0, focuscolor=LEATHER)
+    st.map("TButton", background=[("pressed", MAHOGANY), ("active", LEATHER_HI)])
+    st.configure("Danger.TButton", background=BURGUNDY, foreground=CREAM)
+    st.map("Danger.TButton", background=[("pressed", MAHOGANY), ("active", BURGUNDY_HI)])
+
+    st.configure("TEntry", fieldbackground="#FFFDF7", foreground=INK, padding=4,
+                 bordercolor=BRASS, lightcolor=BRASS, darkcolor=BRASS)
+    st.configure("TCombobox", fieldbackground="#FFFDF7", background=TAB, foreground=INK,
+                 arrowcolor=MAHOGANY, bordercolor=BRASS, lightcolor=BRASS,
+                 darkcolor=BRASS, padding=4)
+    st.map("TCombobox", fieldbackground=[("readonly", "#FFFDF7")],
+           foreground=[("readonly", INK)])
+    st.configure("TCheckbutton", background=PARCHMENT, foreground=INK, font=(f, 10))
+
+    st.configure("Treeview", background=PAPER, fieldbackground=PAPER, foreground=INK,
+                 rowheight=28, font=(f, 10), bordercolor=BRASS, borderwidth=1)
+    st.map("Treeview", background=[("selected", LIBRARY_GREEN)],
+           foreground=[("selected", CREAM)])
+    st.configure("Treeview.Heading", background=MAHOGANY, foreground=GOLD,
+                 font=(f, 10, "bold"), relief="flat", padding=(6, 6))
+    st.map("Treeview.Heading", background=[("active", LEATHER)])
+
+    st.configure("Vertical.TScrollbar", background=TAB, troughcolor=PARCHMENT,
+                 bordercolor=PARCHMENT, arrowcolor=MAHOGANY)
+
+
+def build_banner(root):
+    """Title banner with a brass rule underneath."""
+    banner = tk.Frame(root, bg=MAHOGANY)
+    banner.pack(side="top", fill="x")
+    tk.Label(banner, text="LIBRARY  MANAGER", bg=MAHOGANY, fg=GOLD,
+             font=(FONT_FAMILY, 22, "bold")).pack(pady=(12, 0))
+    tk.Label(banner, text="Catalogue   \u2022   Borrowers   \u2022   Loans",
+             bg=MAHOGANY, fg=CREAM, font=(FONT_FAMILY, 10, "italic")).pack(pady=(0, 12))
+    tk.Frame(root, bg=BRASS, height=3).pack(side="top", fill="x")
 
 
 # ---------- HELPERS ----------
@@ -54,6 +145,8 @@ def make_tree(parent, columns, widths):
     for col, width in zip(columns, widths):
         tree.heading(col, text=col, command=lambda c=col: sort_tree(tree, c, False))
         tree.column(col, width=width, anchor="w")
+    tree.tag_configure("even", background=PAPER)
+    tree.tag_configure("odd", background=PAPER_ALT)
     return tree
 
 
@@ -70,8 +163,14 @@ def id_from_choice(text):
 class LibraryApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("Library Manager (GUI)")
-        self.root.geometry("950x620")
+        self.root.title("Library Manager")
+        self.root.geometry("1000x700")
+        self.root.minsize(820, 520)
+        try:
+            apply_theme(root)
+            build_banner(root)
+        except tk.TclError:
+            pass   # theme problem on this system: keep the default look, app still works
 
         self.conn = get_connection()
         initialize_db(self.conn)
@@ -79,7 +178,7 @@ class LibraryApp:
 
         self.status = tk.StringVar(value="Ready.")
         ttk.Label(root, textvariable=self.status, anchor="w",
-                  relief="sunken").pack(side="bottom", fill="x")
+                  style="Status.TLabel").pack(side="bottom", fill="x")
 
         self.notebook = ttk.Notebook(root)
         self.notebook.pack(expand=True, fill="both", padx=10, pady=10)
@@ -147,8 +246,9 @@ class LibraryApp:
     def fill_tree(self, tree, rows):
         for item in tree.get_children():
             tree.delete(item)
-        for row in rows:
-            tree.insert("", "end", values=["" if v is None else v for v in row])
+        for i, row in enumerate(rows):
+            tree.insert("", "end", values=["" if v is None else v for v in row],
+                        tags=("odd" if i % 2 else "even",))
 
     def labeled_entry(self, form, label, row, col, width=24):
         ttk.Label(form, text=label).grid(row=row, column=col, padx=5, pady=2, sticky="e")
@@ -193,7 +293,7 @@ class LibraryApp:
         btns.pack(fill="x", padx=10, pady=(0, 10))
         ttk.Button(btns, text="Add Book", command=self.add_book).pack(side="left", padx=5)
         ttk.Button(btns, text="Update Selected", command=self.update_book).pack(side="left", padx=5)
-        ttk.Button(btns, text="Delete Selected", command=self.delete_book).pack(side="left", padx=5)
+        ttk.Button(btns, text="Delete Selected", style="Danger.TButton", command=self.delete_book).pack(side="left", padx=5)
         ttk.Button(btns, text="Clear Form", command=self.clear_book_form).pack(side="left", padx=5)
         ttk.Label(btns, text="(Update changes title / ISBN / year; blank = keep)").pack(
             side="left", padx=10)
@@ -289,7 +389,7 @@ class LibraryApp:
         btns.pack(fill="x", padx=10, pady=(0, 10))
         ttk.Button(btns, text="Add Author", command=self.add_author).pack(side="left", padx=5)
         ttk.Button(btns, text="Update Selected", command=self.update_author).pack(side="left", padx=5)
-        ttk.Button(btns, text="Delete Selected", command=self.delete_author).pack(side="left", padx=5)
+        ttk.Button(btns, text="Delete Selected", style="Danger.TButton", command=self.delete_author).pack(side="left", padx=5)
         ttk.Button(btns, text="Clear Form", command=self.clear_author_form).pack(side="left", padx=5)
 
     def refresh_authors(self):
@@ -366,7 +466,7 @@ class LibraryApp:
         btns.pack(fill="x", padx=10, pady=(0, 10))
         ttk.Button(btns, text="Add Borrower", command=self.add_borrower).pack(side="left", padx=5)
         ttk.Button(btns, text="Update Selected", command=self.update_borrower).pack(side="left", padx=5)
-        ttk.Button(btns, text="Delete Selected", command=self.delete_borrower).pack(side="left", padx=5)
+        ttk.Button(btns, text="Delete Selected", style="Danger.TButton", command=self.delete_borrower).pack(side="left", padx=5)
         ttk.Button(btns, text="Clear Form", command=self.clear_borrower_form).pack(side="left", padx=5)
 
     def refresh_borrowers(self):
@@ -453,7 +553,7 @@ class LibraryApp:
         btns.pack(fill="x", padx=10, pady=(0, 10))
         ttk.Button(btns, text="Checkout Book", command=self.checkout_book).pack(side="left", padx=5)
         ttk.Button(btns, text="Return Selected Loan", command=self.return_book).pack(side="left", padx=5)
-        ttk.Button(btns, text="Delete Selected Loan", command=self.delete_loan).pack(side="left", padx=5)
+        ttk.Button(btns, text="Delete Selected Loan", style="Danger.TButton", command=self.delete_loan).pack(side="left", padx=5)
 
     def refresh_loans(self):
         rows = list_loans(self.conn, active_only=self.active_only.get())
